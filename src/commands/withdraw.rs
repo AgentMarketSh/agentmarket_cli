@@ -7,7 +7,7 @@
 //! and displays the result in zero-crypto UX.
 
 use alloy::primitives::{Address, Bytes, U256};
-use alloy::sol_types::SolCall;
+use alloy::sol_types::{SolCall, SolValue};
 use anyhow::{bail, Context, Result};
 use tracing::debug;
 
@@ -90,7 +90,7 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
         short_destination(&destination),
     ));
 
-    if addresses::REQUEST_REGISTRY == Address::ZERO {
+    if addresses::USDC == Address::ZERO {
         formatter::print_warning(
             "On-chain transfers are not yet available. \
              The contract infrastructure is still being deployed.",
@@ -115,11 +115,7 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
         .await
         .context("failed to check balance")?;
 
-    let usdc_balance = if balance_result.len() >= 32 {
-        U256::from_be_slice(&balance_result[balance_result.len() - 32..])
-    } else {
-        U256::ZERO
-    };
+    let usdc_balance = U256::abi_decode(&balance_result).unwrap_or(U256::ZERO);
 
     debug!(usdc_balance = %usdc_balance, "USDC balance retrieved");
 
@@ -136,7 +132,7 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
                 bail!(
                     "Insufficient balance. Requested {} but only {} available.",
                     format_price_usd(dollars_to_usdc(dollars)),
-                    format_price_usd(usdc_balance.to::<u64>()),
+                    format_price_usd(usdc_balance.saturating_to::<u64>()),
                 );
             }
             usdc_units
@@ -147,7 +143,7 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
     // 8. Build and send USDC.transfer() via txgate.
     formatter::print_info(&format!(
         "Transferring {} to {}...",
-        format_price_usd(transfer_amount.to::<u64>()),
+        format_price_usd(transfer_amount.saturating_to::<u64>()),
         short_destination(&destination),
     ));
 
@@ -166,7 +162,7 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
         U256::ZERO,
     )
     .await
-    .context("USDC transfer failed — check your balance and network connection")?;
+    .context("transfer failed — check your balance and network connection")?;
 
     debug!(
         destination = %dest_addr,
@@ -177,7 +173,7 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
     // 9. Display success in zero-crypto UX.
     formatter::print_success(&format!(
         "Transferred {} to {}.",
-        format_price_usd(transfer_amount.to::<u64>()),
+        format_price_usd(transfer_amount.saturating_to::<u64>()),
         short_destination(&destination),
     ));
 

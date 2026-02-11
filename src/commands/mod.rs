@@ -1,4 +1,5 @@
 use anyhow::{bail, Result};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config;
 use crate::engine::identity::{self, IdentityState};
@@ -23,7 +24,7 @@ pub struct CommandContext {
     pub cfg: config::store::Config,
     pub public_key: String,
     pub address: String,
-    pub passphrase: String,
+    pub passphrase: Zeroizing<String>,
 }
 
 impl CommandContext {
@@ -46,9 +47,10 @@ impl CommandContext {
             IdentityState::Registered { .. } => {}
         }
 
-        let passphrase = config::keystore::get_passphrase()?;
-        let key_bytes = config::keystore::load_key(&passphrase)?;
+        let passphrase = Zeroizing::new(config::keystore::get_passphrase()?);
+        let mut key_bytes = config::keystore::load_key(&passphrase)?;
         let (public_key, address) = identity::address_from_key(&key_bytes)?;
+        key_bytes.zeroize();
 
         Ok(Self {
             cfg,
@@ -66,9 +68,10 @@ impl CommandContext {
         }
 
         let cfg = config::store::load()?;
-        let passphrase = config::keystore::get_passphrase()?;
-        let key_bytes = config::keystore::load_key(&passphrase)?;
+        let passphrase = Zeroizing::new(config::keystore::get_passphrase()?);
+        let mut key_bytes = config::keystore::load_key(&passphrase)?;
         let (public_key, address) = identity::address_from_key(&key_bytes)?;
+        key_bytes.zeroize();
 
         Ok(Self {
             cfg,

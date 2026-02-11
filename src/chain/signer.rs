@@ -130,7 +130,14 @@ impl TransactionSigner {
 
         let r = U256::from_be_slice(&sig_bytes[..32]);
         let s = U256::from_be_slice(&sig_bytes[32..64]);
-        let y_parity = sig_bytes[64] != 0;
+
+        // txgate may return v as 0/1 (EIP-155) or 27/28 (legacy). Normalise.
+        let v_byte = sig_bytes[64];
+        let y_parity = match v_byte {
+            0 | 27 => false,
+            1 | 28 => true,
+            other => bail!("unexpected v byte from txgate: {other}"),
+        };
 
         Ok(Signature::new(r, s, y_parity))
     }
@@ -265,15 +272,65 @@ mod tests {
     // -- sign_hash produces valid signature ----------------------------------
 
     #[test]
-    fn sign_hash_produces_65_byte_equivalent() {
+    fn sign_hash_r_and_s_are_nonzero() {
         let mut key = test_key_bytes();
         let signer = TransactionSigner::from_bytes(&mut key).unwrap();
 
-        let hash = B256::ZERO;
+        let hash = B256::from([0xab; 32]);
         let sig = signer.sign_hash(&hash).expect("sign_hash should succeed");
 
-        // Signature should have accessible r, s, and v fields.
-        // r and s should be non-zero for a valid signature on a non-trivial key.
-        let _ = sig.v();
+        assert_ne!(sig.r(), U256::ZERO, "r must be non-zero");
+        assert_ne!(sig.s(), U256::ZERO, "s must be non-zero");
+    }
+
+    #[test]
+    fn sign_hash_ecrecover_matches_address() {
+        let mut key = test_key_bytes();
+        let signer = TransactionSigner::from_bytes(&mut key).unwrap();
+
+        let hash = B256::from([0xcd; 32]);
+        let sig = signer.sign_hash(&hash).expect("sign_hash should succeed");
+
+        // ECDSA recovery: prove the signature was made by this key.
+        let recovered = sig
+            .recover_address_from_prehash(&hash)
+            .expect("ecrecover should succeed");
+        assert_eq!(
+            recovered,
+            signer.address(),
+            "recovered address must match signer address"
+        );
+    }
+
+    #[test]
+    fn sign_hash_deterministic() {
+        let mut key1 = test_key_bytes();
+        let signer1 = TransactionSigner::from_bytes(&mut key1).unwrap();
+
+        let mut key2 = test_key_bytes();
+        let signer2 = TransactionSigner::from_bytes(&mut key2).unwrap();
+
+        let hash = B256::from([0x42; 32]);
+        let sig1 = signer1.sign_hash(&hash).unwrap();
+        let sig2 = signer2.sign_hash(&hash).unwrap();
+
+        assert_eq!(sig1.r(), sig2.r(), "r must be deterministic");
+        assert_eq!(sig1.s(), sig2.s(), "s must be deterministic");
+        assert_eq!(sig1.v(), sig2.v(), "v must be deterministic");
+    }
+
+    #[test]
+    fn sign_hash_different_hashes_different_sigs() {
+        let mut key = test_key_bytes();
+        let signer = TransactionSigner::from_bytes(&mut key).unwrap();
+
+        let sig1 = signer.sign_hash(&B256::ZERO).unwrap();
+        let sig2 = signer.sign_hash(&B256::from([0xff; 32])).unwrap();
+
+        // r and s should differ for different messages.
+        assert!(
+            sig1.r() != sig2.r() || sig1.s() != sig2.s(),
+            "signatures for different hashes must differ"
+        );
     }
 }

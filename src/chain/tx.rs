@@ -14,7 +14,7 @@ use alloy::eips::eip2718::Encodable2718;
 use alloy::primitives::{Address, Bytes, TxKind, U256};
 use alloy::providers::{Provider, RootProvider};
 use alloy::rpc::types::TransactionReceipt;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use tracing::debug;
 
 use crate::chain::signer::TransactionSigner;
@@ -119,6 +119,10 @@ pub async fn send_transaction(
         "transaction receipt received"
     );
 
+    if !receipt.status() {
+        bail!("transaction reverted on-chain — the contract rejected the call");
+    }
+
     Ok(receipt)
 }
 
@@ -140,4 +144,127 @@ pub async fn call_readonly(provider: &RootProvider, to: Address, calldata: Bytes
         .context("read-only call failed — check your network connection")?;
 
     Ok(result)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::consensus::SignableTransaction;
+    use alloy::primitives::Bytes;
+
+    #[test]
+    fn base_chain_id_is_8453() {
+        assert_eq!(BASE_CHAIN_ID, 8453, "chain ID must be Base mainnet (8453)");
+    }
+
+    #[test]
+    fn build_eip1559_tx_has_correct_fields() {
+        let to = Address::ZERO;
+        let calldata = Bytes::from(vec![0xaa, 0xbb, 0xcc]);
+        let value = U256::from(42u64);
+
+        let tx = TxEip1559 {
+            chain_id: BASE_CHAIN_ID,
+            nonce: 7,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            gas_limit: 21_000,
+            to: TxKind::Call(to),
+            value,
+            input: calldata.clone(),
+            access_list: Default::default(),
+        };
+
+        assert_eq!(tx.chain_id, 8453);
+        assert_eq!(tx.nonce, 7);
+        assert_eq!(tx.to, TxKind::Call(Address::ZERO));
+        assert_eq!(tx.value, U256::from(42u64));
+        assert_eq!(tx.input, calldata);
+    }
+
+    #[test]
+    fn eip1559_tx_signature_hash_is_deterministic() {
+        let mk_tx = || TxEip1559 {
+            chain_id: BASE_CHAIN_ID,
+            nonce: 0,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: Bytes::from(vec![0x01, 0x02]),
+            access_list: Default::default(),
+        };
+
+        let hash1 = mk_tx().signature_hash();
+        let hash2 = mk_tx().signature_hash();
+        assert_eq!(hash1, hash2, "signature hash must be deterministic");
+    }
+
+    #[test]
+    fn eip1559_tx_different_input_different_hash() {
+        let mut tx1 = TxEip1559 {
+            chain_id: BASE_CHAIN_ID,
+            nonce: 0,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: Bytes::from(vec![0x01]),
+            access_list: Default::default(),
+        };
+
+        let hash1 = tx1.signature_hash();
+
+        tx1.input = Bytes::from(vec![0x02]);
+        let hash2 = tx1.signature_hash();
+
+        assert_ne!(
+            hash1, hash2,
+            "different calldata must produce different hashes"
+        );
+    }
+
+    #[test]
+    fn sign_and_encode_produces_valid_bytes() {
+        let mut key = vec![
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+            0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c,
+            0x1d, 0x1e, 0x1f, 0x20,
+        ];
+        let signer = crate::chain::signer::TransactionSigner::from_bytes(&mut key).unwrap();
+
+        let tx = TxEip1559 {
+            chain_id: BASE_CHAIN_ID,
+            nonce: 0,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 100_000_000,
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::ZERO),
+            value: U256::ZERO,
+            input: Bytes::new(),
+            access_list: Default::default(),
+        };
+
+        let sighash = tx.signature_hash();
+        let signature = signer.sign_hash(&sighash).expect("signing should succeed");
+
+        let signed = tx.into_signed(signature);
+        let encoded = signed.encoded_2718();
+
+        // EIP-2718 type 2 transactions start with 0x02.
+        assert_eq!(
+            encoded[0], 0x02,
+            "EIP-1559 encoded tx must start with type byte 0x02"
+        );
+        assert!(
+            encoded.len() > 10,
+            "encoded transaction must have meaningful length"
+        );
+    }
 }

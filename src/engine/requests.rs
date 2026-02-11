@@ -14,6 +14,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+use zeroize::Zeroize;
+
 use alloy::primitives::keccak256;
 use anyhow::{Context, Result};
 use rand::Rng;
@@ -248,6 +250,9 @@ pub fn generate_secret() -> (String, String) {
     let secret_hex = hex::encode(secret_bytes);
     let hash = keccak256(secret_bytes);
     let hash_hex = format!("0x{}", hex::encode(hash));
+
+    // Zeroize raw secret bytes — only the hex string survives.
+    secret_bytes.zeroize();
 
     debug!("generated secret and hash");
     (secret_hex, hash_hex)

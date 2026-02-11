@@ -58,8 +58,8 @@ pub enum RequestStatus {
     Responded,
     Validated,
     Claimed,
-    Expired,
     Cancelled,
+    Expired,
 }
 
 impl RequestStatus {
@@ -72,8 +72,8 @@ impl RequestStatus {
             1 => Some(Self::Responded),
             2 => Some(Self::Validated),
             3 => Some(Self::Claimed),
-            4 => Some(Self::Expired),
-            5 => Some(Self::Cancelled),
+            4 => Some(Self::Cancelled),
+            5 => Some(Self::Expired),
             _ => None,
         }
     }
@@ -167,8 +167,8 @@ mod tests {
         assert_eq!(RequestStatus::from_u8(1), Some(RequestStatus::Responded));
         assert_eq!(RequestStatus::from_u8(2), Some(RequestStatus::Validated));
         assert_eq!(RequestStatus::from_u8(3), Some(RequestStatus::Claimed));
-        assert_eq!(RequestStatus::from_u8(4), Some(RequestStatus::Expired));
-        assert_eq!(RequestStatus::from_u8(5), Some(RequestStatus::Cancelled));
+        assert_eq!(RequestStatus::from_u8(4), Some(RequestStatus::Cancelled));
+        assert_eq!(RequestStatus::from_u8(5), Some(RequestStatus::Expired));
     }
 
     #[test]

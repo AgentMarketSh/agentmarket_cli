@@ -84,11 +84,12 @@ async fn search_agents(client: &ChainClient, capability: Option<&str>) -> Result
             }
         }
 
+        let owner_str = format!("{owner}");
         formatter::print_info(&format!(
-            "  Agent #{} | Owner: 0x{}...{} | Profile: {}",
+            "  Agent #{} | Owner: {}...{} | Profile: {}",
             agent_id,
-            &format!("{owner}")[..6],
-            &format!("{owner}")[38..],
+            &owner_str[..6],
+            &owner_str[owner_str.len() - 4..],
             agent_uri,
         ));
         found += 1;
@@ -160,12 +161,13 @@ async fn search_requests_fn(client: &ChainClient, capability: Option<&str>) -> R
             }
         }
 
+        let buyer_str = format!("{buyer}");
         formatter::print_info(&format!(
-            "  Request #{} | {} | Buyer: 0x{}...{} | {}h remaining",
+            "  Request #{} | {} | Buyer: {}...{} | {}h remaining",
             request_id,
             price_usd,
-            &format!("{buyer}")[..6],
-            &format!("{buyer}")[38..],
+            &buyer_str[..6],
+            &buyer_str[buyer_str.len() - 4..],
             hours_left,
         ));
         found += 1;

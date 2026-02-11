@@ -10,6 +10,7 @@ use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::SolCall;
 use anyhow::{bail, Context, Result};
 use tracing::debug;
+use zeroize::Zeroize;
 
 use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
@@ -50,8 +51,9 @@ pub async fn run() -> Result<()> {
 
     // 3. Load keystore, derive address.
     let passphrase = config::keystore::get_passphrase()?;
-    let key_bytes = config::keystore::load_key(&passphrase)?;
+    let mut key_bytes = config::keystore::load_key(&passphrase)?;
     let (public_key, address) = identity::address_from_key(&key_bytes)?;
+    key_bytes.zeroize();
 
     debug!(address = %address, "agent address derived");
 
@@ -134,7 +136,9 @@ pub async fn run() -> Result<()> {
         config::store::save(&cfg)?;
         debug!("config saved with ipfs_profile_cid (contract not yet deployed)");
 
-        formatter::print_success(&format!("Profile ready. CID: {cid}"));
+        formatter::print_success(
+            "Profile ready. It will be registered when the service becomes available.",
+        );
         return Ok(());
     }
 

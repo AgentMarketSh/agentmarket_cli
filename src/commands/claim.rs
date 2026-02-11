@@ -146,6 +146,13 @@ pub async fn run(request_id: String) -> Result<()> {
     formatter::print_info("Submitting claim...");
 
     let secret_bytes = hex::decode(&secret).context("failed to decode claim secret")?;
+    if secret_bytes.len() != 32 {
+        bail!(
+            "Claim secret has invalid length ({} bytes, expected 32). \
+             Your local data may be corrupted.",
+            secret_bytes.len()
+        );
+    }
     let secret_b256 = B256::from_slice(&secret_bytes);
 
     let request_id_u256: U256 = request_id

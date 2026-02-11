@@ -467,4 +467,101 @@ mod tests {
         assert_eq!(event.requestId, U256::from(5u64));
         assert_eq!(event.secret, B256::ZERO);
     }
+
+    // -- ABI function selector verification ----------------------------------
+    //
+    // Verify that abi_encode() produces calldata starting with the correct
+    // 4-byte function selector. A selector mismatch would cause silent
+    // on-chain reverts.
+
+    use alloy::sol_types::SolCall;
+
+    fn selector(calldata: &[u8]) -> [u8; 4] {
+        calldata[..4].try_into().unwrap()
+    }
+
+    #[test]
+    fn register_selector_matches() {
+        // keccak256("register(string)") = 0xf2c298be
+        let call = AgentRegistry::registerCall {
+            agentURI: "ipfs://test".to_string(),
+        };
+        assert_eq!(
+            selector(&call.abi_encode()),
+            AgentRegistry::registerCall::SELECTOR,
+        );
+    }
+
+    #[test]
+    fn usdc_transfer_selector_is_a9059cbb() {
+        // keccak256("transfer(address,uint256)") = 0xa9059cbb
+        let call = USDC::transferCall {
+            to: Address::ZERO,
+            amount: U256::from(1u64),
+        };
+        assert_eq!(selector(&call.abi_encode()), [0xa9, 0x05, 0x9c, 0xbb]);
+    }
+
+    #[test]
+    fn usdc_balance_of_selector_is_70a08231() {
+        // keccak256("balanceOf(address)") = 0x70a08231
+        let call = USDC::balanceOfCall {
+            account: Address::ZERO,
+        };
+        assert_eq!(selector(&call.abi_encode()), [0x70, 0xa0, 0x82, 0x31]);
+    }
+
+    #[test]
+    fn create_request_selector_matches() {
+        let call = RequestRegistry::createRequestCall {
+            ipfsCid: "ipfs://test".to_string(),
+            price: U256::from(1u64),
+            deadline: U256::from(1u64),
+            targetAgentId: U256::from(1u64),
+        };
+        assert_eq!(
+            selector(&call.abi_encode()),
+            RequestRegistry::createRequestCall::SELECTOR,
+        );
+    }
+
+    #[test]
+    fn submit_response_selector_matches() {
+        use alloy::primitives::B256;
+        let call = RequestRegistry::submitResponseCall {
+            requestId: U256::from(1u64),
+            ipfsCid: "ipfs://test".to_string(),
+            secretHash: B256::ZERO,
+        };
+        assert_eq!(
+            selector(&call.abi_encode()),
+            RequestRegistry::submitResponseCall::SELECTOR,
+        );
+    }
+
+    #[test]
+    fn submit_validation_selector_matches() {
+        let call = RequestRegistry::submitValidationCall {
+            requestId: U256::from(1u64),
+            passed: true,
+            validator: Address::ZERO,
+        };
+        assert_eq!(
+            selector(&call.abi_encode()),
+            RequestRegistry::submitValidationCall::SELECTOR,
+        );
+    }
+
+    #[test]
+    fn claim_selector_matches() {
+        use alloy::primitives::B256;
+        let call = RequestRegistry::claimCall {
+            requestId: U256::from(1u64),
+            secret: B256::ZERO,
+        };
+        assert_eq!(
+            selector(&call.abi_encode()),
+            RequestRegistry::claimCall::SELECTOR,
+        );
+    }
 }

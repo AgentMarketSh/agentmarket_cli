@@ -15,6 +15,7 @@ use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::SolCall;
 use anyhow::{bail, Context, Result};
 use tracing::debug;
+use zeroize::Zeroize;
 
 use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
@@ -69,8 +70,9 @@ pub async fn run(
 
     // 3. Load keystore and derive address.
     let passphrase = keystore::get_passphrase()?;
-    let key_bytes = keystore::load_key(&passphrase)?;
+    let mut key_bytes = keystore::load_key(&passphrase)?;
     let (_public_key, address) = identity::address_from_key(&key_bytes)?;
+    key_bytes.zeroize();
 
     debug!(address = %address, "agent address derived");
 
@@ -335,7 +337,21 @@ async fn process_validation(
         }
     }
 
-    // f. Display result to user.
+    // f. Update local request cache status.
+    if let Ok(mut local) = RequestCache::load(&req.request_id) {
+        local.status = if result.passed {
+            LocalRequestStatus::Validated
+        } else {
+            LocalRequestStatus::Responded // keep as Responded if validation failed
+        };
+        local.updated_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = RequestCache::save(&local);
+    }
+
+    // g. Display result to user.
     let status_label = if result.passed { "PASSED" } else { "FAILED" };
     formatter::print_success(&format!(
         "Validation {}: {} (score: {}/100)",
