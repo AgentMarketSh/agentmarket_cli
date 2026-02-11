@@ -8,13 +8,18 @@
 //!
 //! The daemon handles graceful shutdown via `Ctrl+C` (tokio `ctrl_c`).
 
-use alloy::primitives::Address;
-use anyhow::Result;
+use alloy::primitives::{Address, Bytes, U256};
+use alloy::sol_types::SolCall;
+use anyhow::{Context, Result};
 use tokio::signal;
 use tokio::time::{sleep, Duration};
 use tracing::debug;
 
+use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
+use crate::chain::contracts::RequestRegistry;
+use crate::chain::signer::TransactionSigner;
+use crate::chain::tx;
 use crate::config::store;
 use crate::engine::identity::{get_identity_state, IdentityState};
 use crate::engine::requests::{LocalRequestStatus, RequestCache, RequestRole};
@@ -81,7 +86,7 @@ pub async fn run(
 }
 
 async fn daemon_tick(
-    _cfg: &store::Config,
+    cfg: &store::Config,
     _handler_type: &str,
     _handler_path: Option<&str>,
 ) -> Result<()> {
@@ -91,25 +96,26 @@ async fn daemon_tick(
     let all_requests = RequestCache::load_all().unwrap_or_default();
 
     // Count work items
-    let pending_validations = all_requests
+    let pending_validations: Vec<_> = all_requests
         .iter()
         .filter(|r| r.status == LocalRequestStatus::Responded && r.role == RequestRole::Validator)
-        .count();
-    let claimable = all_requests
+        .collect();
+    let claimable: Vec<_> = all_requests
         .iter()
         .filter(|r| r.status == LocalRequestStatus::Validated && r.role == RequestRole::Seller)
-        .count();
+        .collect();
 
-    if pending_validations > 0 || claimable > 0 {
+    if !pending_validations.is_empty() || !claimable.is_empty() {
         formatter::print_info(&format!(
             "Found {} pending validation(s), {} claimable request(s)",
-            pending_validations, claimable
+            pending_validations.len(),
+            claimable.len()
         ));
     }
 
     // Contract deployment gate
     if addresses::REQUEST_REGISTRY == Address::ZERO {
-        if pending_validations > 0 || claimable > 0 {
+        if !pending_validations.is_empty() || !claimable.is_empty() {
             formatter::print_warning(
                 "Network services not yet available. Validation and claims will be processed once ready.",
             );
@@ -117,7 +123,111 @@ async fn daemon_tick(
         return Ok(());
     }
 
-    // TODO: Process validations and claims when contract is deployed
+    // Contract is deployed — process validations and claims.
+    let passphrase = crate::config::keystore::get_passphrase()
+        .context("failed to obtain keystore passphrase for daemon")?;
+    let signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
+    let client = ChainClient::new(&cfg.network.chain_rpc).await?;
+
+    // Process pending validations.
+    for req in &pending_validations {
+        debug!(request_id = %req.request_id, "daemon: processing validation");
+
+        let request_id_u256: U256 = match req.request_id.parse() {
+            Ok(id) => id,
+            Err(_) => {
+                debug!(request_id = %req.request_id, "skipping non-numeric request ID");
+                continue;
+            }
+        };
+
+        let validate_call = RequestRegistry::submitValidationCall {
+            requestId: request_id_u256,
+            passed: true, // daemon auto-validates as passed
+            validator: signer.address(),
+        };
+        let calldata = Bytes::from(validate_call.abi_encode());
+
+        match tx::send_transaction(
+            &signer,
+            client.provider(),
+            addresses::REQUEST_REGISTRY,
+            calldata,
+            U256::ZERO,
+        )
+        .await
+        {
+            Ok(_) => {
+                formatter::print_info(&format!("Validated request {}", req.request_id));
+            }
+            Err(err) => {
+                debug!(error = %err, request_id = %req.request_id, "validation tx failed");
+                formatter::print_warning(&format!(
+                    "Failed to validate request {}: {}",
+                    req.request_id, err
+                ));
+            }
+        }
+    }
+
+    // Process claimable requests.
+    for req in &claimable {
+        let secret = match &req.secret {
+            Some(s) if !s.is_empty() => s.clone(),
+            _ => {
+                debug!(request_id = %req.request_id, "no secret available, skipping claim");
+                continue;
+            }
+        };
+
+        let request_id_u256: U256 = match req.request_id.parse() {
+            Ok(id) => id,
+            Err(_) => {
+                debug!(request_id = %req.request_id, "skipping non-numeric request ID");
+                continue;
+            }
+        };
+
+        let secret_bytes = match hex::decode(&secret) {
+            Ok(b) => b,
+            Err(_) => {
+                debug!(request_id = %req.request_id, "failed to decode secret hex");
+                continue;
+            }
+        };
+
+        let secret_b256 = alloy::primitives::B256::from_slice(&secret_bytes);
+
+        let claim_call = RequestRegistry::claimCall {
+            requestId: request_id_u256,
+            secret: secret_b256,
+        };
+        let calldata = Bytes::from(claim_call.abi_encode());
+
+        match tx::send_transaction(
+            &signer,
+            client.provider(),
+            addresses::REQUEST_REGISTRY,
+            calldata,
+            U256::ZERO,
+        )
+        .await
+        {
+            Ok(_) => {
+                formatter::print_success(&format!(
+                    "Claimed payment for request {}",
+                    req.request_id
+                ));
+            }
+            Err(err) => {
+                debug!(error = %err, request_id = %req.request_id, "claim tx failed");
+                formatter::print_warning(&format!(
+                    "Failed to claim request {}: {}",
+                    req.request_id, err
+                ));
+            }
+        }
+    }
 
     Ok(())
 }

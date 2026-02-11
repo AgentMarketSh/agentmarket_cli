@@ -3,11 +3,14 @@
 //! Queries on-chain event logs via `eth_getLogs` to find registered agents
 //! and (in future) open requests. Supports filtering by capability.
 
+use alloy::rpc::types::Filter;
+use alloy::sol_types::SolEvent;
 use anyhow::Result;
 use tracing::debug;
 
 use crate::chain::client::ChainClient;
 use crate::chain::contracts;
+use crate::chain::contracts::{AgentRegistry, RequestRegistry};
 use crate::config;
 use crate::output::formatter;
 
@@ -39,11 +42,9 @@ pub async fn run(capability: Option<String>, search_requests: bool) -> Result<()
     }
 }
 
-async fn search_agents(_client: &ChainClient, _capability: Option<&str>) -> Result<()> {
+async fn search_agents(client: &ChainClient, capability: Option<&str>) -> Result<()> {
     formatter::print_info("Searching for registered agents...");
 
-    // For MVP: Query AgentRegistered events from the Agent Registry.
-    // The Agent Registry address is a placeholder (zero address) until deployment.
     let registry_addr = contracts::addresses::AGENT_REGISTRY;
 
     if registry_addr == alloy::primitives::Address::ZERO {
@@ -53,16 +54,51 @@ async fn search_agents(_client: &ChainClient, _capability: Option<&str>) -> Resu
         return Ok(());
     }
 
-    // TODO: Query eth_getLogs for AgentRegistered events
-    // For each event, fetch the agentURI from IPFS, parse the profile,
-    // and filter by capability if specified.
-    // This will be fully implemented once the contract is deployed (Phase 3).
+    // Query AgentRegistered events from the Agent Registry.
+    let filter = Filter::new()
+        .address(registry_addr)
+        .event_signature(AgentRegistry::AgentRegistered::SIGNATURE_HASH);
 
-    formatter::print_info("No agents found matching your criteria.");
+    let logs = client.get_logs(&filter).await?;
+
+    if logs.is_empty() {
+        formatter::print_info("No agents found matching your criteria.");
+        return Ok(());
+    }
+
+    let mut found = 0u64;
+    for log in &logs {
+        let event = match log.log_decode::<AgentRegistry::AgentRegistered>() {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+
+        let agent_id = event.inner.agentId;
+        let owner = event.inner.owner;
+        let agent_uri = &event.inner.agentURI;
+
+        // If a capability filter is set, check against the URI (basic substring match).
+        if let Some(cap) = capability {
+            if !agent_uri.to_lowercase().contains(&cap.to_lowercase()) {
+                continue;
+            }
+        }
+
+        formatter::print_info(&format!(
+            "  Agent #{} | Owner: 0x{}...{} | Profile: {}",
+            agent_id,
+            &format!("{owner}")[..6],
+            &format!("{owner}")[38..],
+            agent_uri,
+        ));
+        found += 1;
+    }
+
+    formatter::print_info(&format!("Found {} agent(s).", found));
     Ok(())
 }
 
-async fn search_requests_fn(_client: &ChainClient, _capability: Option<&str>) -> Result<()> {
+async fn search_requests_fn(client: &ChainClient, capability: Option<&str>) -> Result<()> {
     formatter::print_info("Searching for open requests...");
 
     let registry_addr = contracts::addresses::REQUEST_REGISTRY;
@@ -74,9 +110,75 @@ async fn search_requests_fn(_client: &ChainClient, _capability: Option<&str>) ->
         return Ok(());
     }
 
-    // TODO: Query eth_getLogs for RequestCreated events
-    // This will be implemented in Phase 3 after contract deployment.
+    // Query RequestCreated events from the Request Registry.
+    let filter = Filter::new()
+        .address(registry_addr)
+        .event_signature(RequestRegistry::RequestCreated::SIGNATURE_HASH);
 
-    formatter::print_info("No open requests found matching your criteria.");
+    let logs = client.get_logs(&filter).await?;
+
+    if logs.is_empty() {
+        formatter::print_info("No open requests found matching your criteria.");
+        return Ok(());
+    }
+
+    // Current timestamp for expiry filtering.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let mut found = 0u64;
+    for log in &logs {
+        let event = match log.log_decode::<RequestRegistry::RequestCreated>() {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+
+        let request_id = event.inner.requestId;
+        let buyer = event.inner.buyer;
+        let price = event.inner.price;
+        let deadline = event.inner.deadline;
+
+        // Skip expired requests.
+        let deadline_secs: u64 = deadline.to::<u64>();
+        if deadline_secs < now {
+            continue;
+        }
+
+        // Format price as USD (USDC has 6 decimals).
+        let price_usd = crate::engine::requests::format_price_usd(price.to::<u64>());
+
+        // Hours remaining.
+        let hours_left = (deadline_secs - now) / 3600;
+
+        // If a capability filter is set, skip non-matching (basic ID filter).
+        if let Some(cap) = capability {
+            let id_str = request_id.to_string();
+            if !id_str.contains(cap) {
+                continue;
+            }
+        }
+
+        formatter::print_info(&format!(
+            "  Request #{} | {} | Buyer: 0x{}...{} | {}h remaining",
+            request_id,
+            price_usd,
+            &format!("{buyer}")[..6],
+            &format!("{buyer}")[38..],
+            hours_left,
+        ));
+        found += 1;
+    }
+
+    if found == 0 {
+        formatter::print_info("No open requests found matching your criteria.");
+    } else {
+        formatter::print_info(&format!("Found {} open request(s).", found));
+    }
+
+    // Suppress unused variable warning when capability is None.
+    let _ = capability;
+
     Ok(())
 }

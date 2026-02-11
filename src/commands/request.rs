@@ -7,13 +7,17 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, Bytes, U256};
+use alloy::sol_types::SolCall;
 use anyhow::{bail, Context, Result};
 use tracing::debug;
 
 use super::CommandContext;
 use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
+use crate::chain::contracts::RequestRegistry;
+use crate::chain::signer::TransactionSigner;
+use crate::chain::tx;
 use crate::chain::types::Balance;
 use crate::engine::requests::{
     dollars_to_usdc, format_price_usd, LocalRequest, LocalRequestStatus, RequestCache, RequestRole,
@@ -180,32 +184,42 @@ pub async fn run(
         return Ok(());
     }
 
-    // Contract is deployed — submit on-chain (placeholder with TODO).
-    // TODO: Once alloy provider-with-signer integration is complete,
-    // send the actual createRequest transaction here:
-    //   let signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
-    //   let provider = ProviderBuilder::new()
-    //       .signer(signer.inner().clone())
-    //       .on_http(cfg.network.chain_rpc.parse()?);
-    //   let registry = RequestRegistry::new(addresses::REQUEST_REGISTRY, provider);
-    //   let receipt = registry
-    //       .createRequest(
-    //           format!("ipfs://{cid}"),
-    //           U256::from(price_usdc),
-    //           U256::from(deadline_ts),
-    //           U256::from(target_agent_id),
-    //       )
-    //       .send()
-    //       .await?
-    //       .get_receipt()
-    //       .await?;
-    //   let request_id = extract_request_id_from_receipt(&receipt);
-
+    // Contract is deployed — submit on-chain.
     formatter::print_info("Submitting request...");
+
+    let create_call = RequestRegistry::createRequestCall {
+        ipfsCid: format!("ipfs://{cid}"),
+        price: U256::from(price_usdc),
+        deadline: U256::from(deadline_ts),
+        targetAgentId: U256::from(target_agent_id),
+    };
+    let calldata = Bytes::from(create_call.abi_encode());
+
+    let signer = TransactionSigner::from_keystore_with_passphrase(&ctx.passphrase)?;
+    let receipt = tx::send_transaction(
+        &signer,
+        client.provider(),
+        addresses::REQUEST_REGISTRY,
+        calldata,
+        U256::ZERO,
+    )
+    .await
+    .context("request submission failed — check your balance and network connection")?;
+
+    // Extract request_id from RequestCreated event.
+    let on_chain_id = receipt
+        .inner
+        .logs()
+        .iter()
+        .find_map(|log| log.log_decode::<RequestRegistry::RequestCreated>().ok())
+        .map(|event| event.inner.requestId.to_string())
+        .unwrap_or_else(|| local_request_id.clone());
+
+    debug!(request_id = %on_chain_id, "request confirmed on-chain");
 
     // 11. Save to local request cache.
     let local_request = LocalRequest {
-        request_id: local_request_id.clone(),
+        request_id: on_chain_id.clone(),
         role: RequestRole::Buyer,
         status: LocalRequestStatus::Open,
         request_cid: cid.clone(),
@@ -220,11 +234,11 @@ pub async fn run(
     };
 
     RequestCache::save(&local_request)?;
-    debug!(request_id = %local_request_id, "request saved to local cache");
+    debug!(request_id = %on_chain_id, "request saved to local cache");
 
     // 12. Display success with request details (zero-crypto UX).
     formatter::print_success(&format!(
-        "Request created (ID: {local_request_id}). Task: \"{task}\" for {}",
+        "Request created (ID: {on_chain_id}). Task: \"{task}\" for {}",
         format_price_usd(price_usdc),
     ));
 

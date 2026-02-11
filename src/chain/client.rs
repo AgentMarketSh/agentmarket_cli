@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, U256};
 use alloy::providers::{Provider, ProviderBuilder, RootProvider};
+use alloy::rpc::types::{Filter, Log};
 use anyhow::{Context, Result};
 use tracing::debug;
 
@@ -100,6 +101,19 @@ impl ChainClient {
     /// Returns the RPC URL this client is connected to.
     pub fn rpc_url(&self) -> &str {
         &self.rpc_url
+    }
+
+    /// Access the underlying provider for direct use with transaction helpers.
+    pub fn provider(&self) -> &RootProvider {
+        &self.provider
+    }
+
+    /// Get event logs matching the given filter.
+    pub async fn get_logs(&self, filter: &Filter) -> Result<Vec<Log>> {
+        self.provider
+            .get_logs(filter)
+            .await
+            .context("unable to retrieve event logs — check your network connection")
     }
 }
 

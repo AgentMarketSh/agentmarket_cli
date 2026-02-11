@@ -58,6 +58,9 @@ sol! {
         /// Approve `spender` to transfer up to `amount` tokens on behalf of the caller.
         function approve(address spender, uint256 amount) external returns (bool);
 
+        /// Transfer `amount` tokens to `to` from the caller's balance.
+        function transfer(address to, uint256 amount) external returns (bool);
+
         /// Transfer `amount` tokens from `from` to `to` (requires prior approval).
         function transferFrom(address from, address to, uint256 amount) external returns (bool);
 
@@ -304,6 +307,16 @@ mod tests {
             amount: U256::from(500_000u64),
         };
         assert_eq!(call.amount, U256::from(500_000u64));
+    }
+
+    #[test]
+    fn usdc_transfer_call_can_be_constructed() {
+        let call = USDC::transferCall {
+            to: Address::ZERO,
+            amount: U256::from(1_000_000u64),
+        };
+        assert_eq!(call.to, Address::ZERO);
+        assert_eq!(call.amount, U256::from(1_000_000u64));
     }
 
     #[test]

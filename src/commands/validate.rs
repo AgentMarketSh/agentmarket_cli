@@ -11,11 +11,16 @@
 
 use std::time::Duration;
 
-use alloy::primitives::Address;
-use anyhow::{bail, Result};
+use alloy::primitives::{Address, Bytes, U256};
+use alloy::sol_types::SolCall;
+use anyhow::{bail, Context, Result};
 use tracing::debug;
 
+use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
+use crate::chain::contracts::RequestRegistry;
+use crate::chain::signer::TransactionSigner;
+use crate::chain::tx;
 use crate::config::{keystore, store};
 use crate::engine::handlers::{self, HandlerType};
 use crate::engine::identity::{self, IdentityState};
@@ -131,7 +136,7 @@ pub async fn run(
         };
 
         if let Some(req) = target {
-            process_validation(req, &resolved_handler, &address)?;
+            process_validation(req, &resolved_handler, &address, None).await?;
         }
 
         return Ok(());
@@ -140,6 +145,14 @@ pub async fn run(
     // -----------------------------------------------------------------------
     // Contract is deployed -- full on-chain validation flow.
     // -----------------------------------------------------------------------
+
+    // Build signing context for on-chain submissions.
+    let signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
+    let client = ChainClient::new(&cfg.network.chain_rpc).await?;
+    let sign_ctx = Some(SigningContext {
+        signer: &signer,
+        client: &client,
+    });
 
     if auto_mode {
         formatter::print_info("Entering validation loop (auto mode). Press Ctrl+C to stop.");
@@ -153,7 +166,8 @@ pub async fn run(
         }
 
         loop {
-            match poll_and_validate(&resolved_handler, &address, filter.as_deref()) {
+            match poll_and_validate(&resolved_handler, &address, filter.as_deref(), sign_ctx).await
+            {
                 Ok(found) => {
                     if found {
                         debug!("processed a validation in auto mode");
@@ -171,7 +185,7 @@ pub async fn run(
         }
     } else {
         // Single-shot mode: check for one pending validation and process it.
-        match poll_and_validate(&resolved_handler, &address, filter.as_deref())? {
+        match poll_and_validate(&resolved_handler, &address, filter.as_deref(), sign_ctx).await? {
             true => {
                 formatter::print_success("Validation complete.");
             }
@@ -185,14 +199,24 @@ pub async fn run(
     Ok(())
 }
 
+/// Signing context for on-chain submissions.
+#[derive(Clone, Copy)]
+struct SigningContext<'a> {
+    signer: &'a TransactionSigner,
+    client: &'a ChainClient,
+}
+
 /// Poll for pending validations and process one if found.
 ///
 /// Returns `true` if a validation was processed, `false` if none were found.
-fn poll_and_validate(handler: &HandlerType, address: &str, _filter: Option<&str>) -> Result<bool> {
+async fn poll_and_validate(
+    handler: &HandlerType,
+    address: &str,
+    _filter: Option<&str>,
+    sign_ctx: Option<SigningContext<'_>>,
+) -> Result<bool> {
     debug!("polling for pending validations");
 
-    // TODO: When the contract is live, query on-chain for requests in
-    // Responded status that need validation. For now, check local cache.
     let responded = RequestCache::load_by_status(LocalRequestStatus::Responded)?;
 
     if responded.is_empty() {
@@ -201,7 +225,7 @@ fn poll_and_validate(handler: &HandlerType, address: &str, _filter: Option<&str>
 
     // Process the first pending validation.
     if let Some(req) = responded.first() {
-        process_validation(req, handler, address)?;
+        process_validation(req, handler, address, sign_ctx).await?;
         return Ok(true);
     }
 
@@ -209,10 +233,11 @@ fn poll_and_validate(handler: &HandlerType, address: &str, _filter: Option<&str>
 }
 
 /// Process a single validation: retrieve deliverable, run handler, save result.
-fn process_validation(
+async fn process_validation(
     req: &crate::engine::requests::LocalRequest,
     handler: &HandlerType,
     _address: &str,
+    sign_ctx: Option<SigningContext<'_>>,
 ) -> Result<()> {
     debug!(request_id = %req.request_id, "processing validation");
 
@@ -227,10 +252,6 @@ fn process_validation(
     //    and decrypted. For now, use a placeholder since we don't have the
     //    encrypted content available locally without IPFS retrieval.
     let deliverable = if let Some(ref cid) = req.response_cid {
-        // TODO: Retrieve from IPFS and decrypt:
-        //   let ipfs_client = IpfsClient::from_config(&cfg);
-        //   let encrypted = ipfs_client.cat(cid).await?;
-        //   let decrypted = encryption::decrypt(&key_bytes, &encrypted)?;
         debug!(cid = %cid, "would retrieve deliverable from IPFS (placeholder)");
         format!("[Deliverable from IPFS: {cid}]").into_bytes()
     } else {
@@ -276,26 +297,42 @@ fn process_validation(
     // d. Save result locally.
     validation::save_result(&result)?;
 
-    // e. Submit validation on-chain (if contract deployed).
+    // e. Submit validation on-chain (if contract deployed and signing context available).
     if addresses::REQUEST_REGISTRY != Address::ZERO {
-        // TODO: Submit submitValidation transaction on-chain:
-        //   let signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
-        //   let provider = ProviderBuilder::new()
-        //       .signer(signer.inner().clone())
-        //       .on_http(cfg.network.chain_rpc.parse()?);
-        //   let registry = RequestRegistry::new(addresses::REQUEST_REGISTRY, provider);
-        //   registry.submitValidation(
-        //       U256::from_str(&req.request_id)?,
-        //       result.passed,
-        //       addr,
-        //   ).send().await?.get_receipt().await?;
-        formatter::print_info("Submitting validation...");
-        debug!(
-            contract = %addresses::REQUEST_REGISTRY,
-            request_id = %req.request_id,
-            passed = result.passed,
-            "would submit submitValidation transaction (placeholder)"
-        );
+        if let Some(ctx) = sign_ctx {
+            formatter::print_info("Submitting validation...");
+
+            let request_id_u256: U256 = req
+                .request_id
+                .parse()
+                .context("failed to parse request ID as number")?;
+
+            let validator_addr = ctx.signer.address();
+
+            let validate_call = RequestRegistry::submitValidationCall {
+                requestId: request_id_u256,
+                passed: result.passed,
+                validator: validator_addr,
+            };
+            let calldata = Bytes::from(validate_call.abi_encode());
+
+            tx::send_transaction(
+                ctx.signer,
+                ctx.client.provider(),
+                addresses::REQUEST_REGISTRY,
+                calldata,
+                U256::ZERO,
+            )
+            .await
+            .context("validation submission failed")?;
+
+            debug!(
+                contract = %addresses::REQUEST_REGISTRY,
+                request_id = %req.request_id,
+                passed = result.passed,
+                "submitValidation transaction confirmed"
+            );
+        }
     }
 
     // f. Display result to user.

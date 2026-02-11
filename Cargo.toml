@@ -28,8 +28,8 @@ hex = "0.4"
 rpassword = "5"
 zeroize = "1"
 
-# TODO: add txgate once we confirm crate availability
-# txgate = "0.1"
+txgate-crypto = "0.3"
+txgate-chain = "0.3"
 
 [dev-dependencies]
 tempfile = "3"

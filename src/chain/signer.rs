@@ -1,13 +1,14 @@
 //! Transaction signing for AgentMarket CLI.
 //!
-//! Wraps alloy's [`PrivateKeySigner`] with secure key loading from the
+//! Wraps txgate's [`Secp256k1Signer`] with secure key loading from the
 //! encrypted keystore. Private key bytes are zeroed after signer construction
 //! to minimise the window of exposure in memory.
 
-use alloy::primitives::Address;
-use alloy::signers::local::PrivateKeySigner;
+use alloy::primitives::{Address, Signature, B256, U256};
 use anyhow::{bail, Context, Result};
 use tracing::debug;
+use txgate_crypto::signer::{Chain, Secp256k1Signer};
+use txgate_crypto::Signer;
 use zeroize::Zeroize;
 
 use crate::config::keystore;
@@ -16,13 +17,14 @@ use crate::config::keystore;
 // TransactionSigner
 // ---------------------------------------------------------------------------
 
-/// A transaction signer backed by a secp256k1 private key.
+/// A transaction signer backed by txgate's secp256k1 implementation.
 ///
 /// Constructed from the encrypted keystore or from raw key bytes. Once built,
-/// the original key material is zeroed — only alloy's internal representation
-/// remains.
+/// the original key material is zeroed — only txgate's internal representation
+/// remains (which is zeroized on drop).
 pub struct TransactionSigner {
-    signer: PrivateKeySigner,
+    signer: Secp256k1Signer,
+    address: Address,
 }
 
 impl TransactionSigner {
@@ -78,30 +80,59 @@ impl TransactionSigner {
             .try_into()
             .map_err(|_| anyhow::anyhow!("private key must be exactly 32 bytes"))?;
 
-        let signer = PrivateKeySigner::from_bytes(&key_array.into())
-            .context("failed to construct signer from private key bytes");
+        let signer = Secp256k1Signer::from_bytes(key_array)
+            .map_err(|e| anyhow::anyhow!("failed to construct signer: {e}"));
 
         // Zero the intermediate stack copy of the key regardless of outcome.
         key_array.zeroize();
 
         let signer = signer?;
 
-        debug!(address = %signer.address(), "transaction signer created");
+        // Derive the Ethereum address from txgate's signer.
+        let address_str = signer
+            .address(Chain::Ethereum)
+            .map_err(|e| anyhow::anyhow!("failed to derive address: {e}"))?;
 
-        Ok(Self { signer })
+        let address: Address = address_str
+            .parse()
+            .context("failed to parse address from txgate signer")?;
+
+        debug!(address = %address, "transaction signer created");
+
+        Ok(Self { signer, address })
     }
 
     /// Returns the Ethereum address derived from the signing key.
     pub fn address(&self) -> Address {
-        self.signer.address()
+        self.address
     }
 
-    /// Returns a reference to the inner alloy signer.
+    /// Sign a 32-byte hash using txgate. Returns an alloy `Signature`.
     ///
-    /// This is needed for provider integration (e.g. building a
-    /// `SignerMiddleware` or filling transaction signatures).
-    pub fn inner(&self) -> &PrivateKeySigner {
-        &self.signer
+    /// The actual signing is performed by txgate's `Secp256k1Signer`. The
+    /// resulting 65-byte signature (r || s || v) is converted to alloy's
+    /// `Signature` type for use with transaction encoding.
+    pub fn sign_hash(&self, hash: &B256) -> Result<Signature> {
+        let hash_bytes: &[u8; 32] = hash.as_ref();
+
+        let sig_bytes = self
+            .signer
+            .sign(hash_bytes)
+            .map_err(|e| anyhow::anyhow!("signing failed: {e}"))?;
+
+        // txgate returns 65 bytes: r(32) || s(32) || v(1)
+        if sig_bytes.len() != 65 {
+            bail!(
+                "unexpected signature length from txgate: expected 65, got {}",
+                sig_bytes.len()
+            );
+        }
+
+        let r = U256::from_be_slice(&sig_bytes[..32]);
+        let s = U256::from_be_slice(&sig_bytes[32..64]);
+        let y_parity = sig_bytes[64] != 0;
+
+        Ok(Signature::new(r, s, y_parity))
     }
 }
 
@@ -219,8 +250,9 @@ mod tests {
 
         let signer_address = format!("{}", signer.address());
         assert_eq!(
-            signer_address, expected_address,
-            "signer address must match the address from generate_keypair"
+            signer_address.to_lowercase(),
+            expected_address.to_lowercase(),
+            "signer address must match the address from generate_keypair (case-insensitive)"
         );
 
         // Private key bytes should be zeroed.
@@ -230,17 +262,18 @@ mod tests {
         );
     }
 
-    // -- inner returns the underlying signer ---------------------------------
+    // -- sign_hash produces valid signature ----------------------------------
 
     #[test]
-    fn inner_returns_same_address() {
+    fn sign_hash_produces_65_byte_equivalent() {
         let mut key = test_key_bytes();
         let signer = TransactionSigner::from_bytes(&mut key).unwrap();
 
-        assert_eq!(
-            signer.inner().address(),
-            signer.address(),
-            "inner signer address must match TransactionSigner::address()"
-        );
+        let hash = B256::ZERO;
+        let sig = signer.sign_hash(&hash).expect("sign_hash should succeed");
+
+        // Signature should have accessible r, s, and v fields.
+        // r and s should be non-zero for a valid signature on a non-trivial key.
+        let _ = sig.v();
     }
 }

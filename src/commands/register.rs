@@ -6,7 +6,8 @@
 //! the profile is still uploaded and the CID is saved to config so the
 //! user does not have to re-upload later.
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, Bytes, U256};
+use alloy::sol_types::SolCall;
 use anyhow::{bail, Context, Result};
 use tracing::debug;
 
@@ -14,6 +15,7 @@ use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
 use crate::chain::contracts::AgentRegistry;
 use crate::chain::signer::TransactionSigner;
+use crate::chain::tx;
 use crate::chain::types::Balance;
 use crate::config;
 use crate::engine::identity::{self, IdentityState};
@@ -136,13 +138,14 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
 
-    // Build the register call data (for future transaction submission).
-    let _register_call = AgentRegistry::registerCall {
+    // Build the register call data.
+    let register_call = AgentRegistry::registerCall {
         agentURI: agent_uri.clone(),
     };
+    let calldata = Bytes::from(register_call.abi_encode());
 
     // Build the transaction signer for sending the registration tx.
-    let _signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
+    let signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
 
     debug!(
         contract = %addresses::AGENT_REGISTRY,
@@ -150,28 +153,47 @@ pub async fn run() -> Result<()> {
         "submitting registration transaction"
     );
 
-    // TODO: Once alloy provider-with-signer integration is complete,
-    // send the actual transaction here:
-    //   let provider = ProviderBuilder::new()
-    //       .signer(signer.inner().clone())
-    //       .on_http(cfg.network.chain_rpc.parse()?);
-    //   let registry = AgentRegistry::new(addresses::AGENT_REGISTRY, provider);
-    //   let receipt = registry.register(agent_uri).send().await?.get_receipt().await?;
-    //   let agent_id = extract_agent_id_from_receipt(&receipt);
-    //
-    // For now, we save the CID and mark registration as pending.
     formatter::print_info("Submitting registration...");
 
-    // 8–9. Update config with profile CID (agent_id will be set once the
-    //       transaction is confirmed and the event is parsed).
+    // 8. Send the registration transaction via txgate.
+    let receipt = tx::send_transaction(
+        &signer,
+        client.provider(),
+        addresses::AGENT_REGISTRY,
+        calldata,
+        U256::ZERO,
+    )
+    .await
+    .context("registration failed — check your balance and network connection")?;
+
+    // 9. Extract agent_id from AgentRegistered event in receipt logs.
+    let agent_id = receipt
+        .inner
+        .logs()
+        .iter()
+        .find_map(|log| log.log_decode::<AgentRegistry::AgentRegistered>().ok())
+        .map(|event| event.inner.agentId.to_string())
+        .unwrap_or_default();
+
+    debug!(agent_id = %agent_id, "registration confirmed");
+
+    // 10. Update config with profile CID and agent ID.
+    if !agent_id.is_empty() {
+        cfg.identity.agent_id = agent_id.clone();
+    }
     cfg.identity.ipfs_profile_cid = cid.clone();
     config::store::save(&cfg)?;
-    debug!("config saved with ipfs_profile_cid");
+    debug!("config saved with ipfs_profile_cid and agent_id");
 
-    // 10. Display success message (zero-crypto UX).
+    // 11. Display success message (zero-crypto UX).
     formatter::print_success(&format!(
-        "Agent \"{}\" profile uploaded. Registration pending confirmation.",
+        "Agent \"{}\" registered successfully.{}",
         cfg.agent.name,
+        if !agent_id.is_empty() {
+            format!(" (ID: {agent_id})")
+        } else {
+            String::new()
+        },
     ));
 
     Ok(())

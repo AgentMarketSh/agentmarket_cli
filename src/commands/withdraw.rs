@@ -6,13 +6,17 @@
 //! interaction is wired, builds a `USDC.transfer()` transaction
 //! and displays the result in zero-crypto UX.
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, Bytes, U256};
+use alloy::sol_types::SolCall;
 use anyhow::{bail, Context, Result};
 use tracing::debug;
 
 use super::CommandContext;
 use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
+use crate::chain::contracts::USDC;
+use crate::chain::signer::TransactionSigner;
+use crate::chain::tx;
 use crate::chain::types::Balance;
 use crate::engine::requests::{dollars_to_usdc, format_price_usd};
 use crate::output::formatter;
@@ -71,15 +75,7 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
         }
     }
 
-    // 5. Contract deployment gate: check if USDC contract interaction is
-    //    available. The USDC address on Base is always set (it is a pre-deployed
-    //    token), so we gate on the Request Registry to determine whether our
-    //    full contract stack is live. For now, display the intended action.
-    //
-    //    TODO: Once USDC.transfer() is added to the sol! interface and the
-    //    alloy provider-with-signer integration is complete, perform the
-    //    actual on-chain transfer here.
-
+    // 5. Contract deployment gate.
     let withdraw_display = match amount {
         Some(dollars) => {
             let usdc_amount = dollars_to_usdc(dollars);
@@ -94,20 +90,12 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
         short_destination(&destination),
     ));
 
-    // TODO: Query USDC.balanceOf(agent_addr) to check on-chain USDC balance.
-    //   let usdc_contract = USDC::new(addresses::USDC, &provider);
-    //   let usdc_balance = usdc_contract.balanceOf(agent_addr).call().await?;
-    //
-    // For now, we cannot query the USDC balance without a provider-with-signer,
-    // so we proceed with the deployment gate check.
-
     if addresses::REQUEST_REGISTRY == Address::ZERO {
         formatter::print_warning(
             "On-chain transfers are not yet available. \
              The contract infrastructure is still being deployed.",
         );
 
-        // Display what would happen once contracts are live.
         formatter::print_info(&format!(
             "When available, {} will be transferred from your agent to {}.",
             withdraw_display,
@@ -118,45 +106,78 @@ pub async fn run(destination: String, amount: Option<f64>) -> Result<()> {
         return Ok(());
     }
 
-    // 6. Contracts are deployed — display confirmation prompt.
+    // 6. Query USDC balance via read-only call.
+    let balance_call = USDC::balanceOfCall {
+        account: agent_addr,
+    };
+    let balance_calldata = Bytes::from(balance_call.abi_encode());
+    let balance_result = tx::call_readonly(client.provider(), addresses::USDC, balance_calldata)
+        .await
+        .context("failed to check balance")?;
+
+    let usdc_balance = if balance_result.len() >= 32 {
+        U256::from_be_slice(&balance_result[balance_result.len() - 32..])
+    } else {
+        U256::ZERO
+    };
+
+    debug!(usdc_balance = %usdc_balance, "USDC balance retrieved");
+
+    if usdc_balance.is_zero() {
+        formatter::print_info("Your agent has no earnings to withdraw.");
+        return Ok(());
+    }
+
+    // 7. Determine transfer amount.
+    let transfer_amount = match amount {
+        Some(dollars) => {
+            let usdc_units = U256::from(dollars_to_usdc(dollars));
+            if usdc_units > usdc_balance {
+                bail!(
+                    "Insufficient balance. Requested {} but only {} available.",
+                    format_price_usd(dollars_to_usdc(dollars)),
+                    format_price_usd(usdc_balance.to::<u64>()),
+                );
+            }
+            usdc_units
+        }
+        None => usdc_balance,
+    };
+
+    // 8. Build and send USDC.transfer() via txgate.
     formatter::print_info(&format!(
         "Transferring {} to {}...",
-        withdraw_display,
+        format_price_usd(transfer_amount.to::<u64>()),
         short_destination(&destination),
     ));
 
-    // 7. Build and execute the USDC.transfer() transaction.
-    //
-    // TODO: Wire up the actual transfer once USDC.transfer() is in the sol!
-    // interface and alloy provider-with-signer is integrated:
-    //
-    //   let signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
-    //   let provider = ProviderBuilder::new()
-    //       .signer(signer.inner().clone())
-    //       .on_http(cfg.network.chain_rpc.parse()?);
-    //   let usdc_contract = USDC::new(addresses::USDC, provider);
-    //
-    //   // Determine amount: if None, query balanceOf first.
-    //   let transfer_amount = match amount {
-    //       Some(dollars) => U256::from(dollars_to_usdc(dollars)),
-    //       None => usdc_contract.balanceOf(agent_addr).call().await?,
-    //   };
-    //
-    //   let receipt = usdc_contract
-    //       .transfer(dest_addr, transfer_amount)
-    //       .send().await?
-    //       .get_receipt().await?;
+    let transfer_call = USDC::transferCall {
+        to: dest_addr,
+        amount: transfer_amount,
+    };
+    let calldata = Bytes::from(transfer_call.abi_encode());
+
+    let signer = TransactionSigner::from_keystore_with_passphrase(&ctx.passphrase)?;
+    tx::send_transaction(
+        &signer,
+        client.provider(),
+        addresses::USDC,
+        calldata,
+        U256::ZERO,
+    )
+    .await
+    .context("USDC transfer failed — check your balance and network connection")?;
 
     debug!(
         destination = %dest_addr,
-        usdc_contract = %addresses::USDC,
-        "submitting USDC transfer (placeholder)"
+        amount = %transfer_amount,
+        "USDC transfer confirmed"
     );
 
-    // 8. Display success in zero-crypto UX.
+    // 9. Display success in zero-crypto UX.
     formatter::print_success(&format!(
         "Transferred {} to {}.",
-        withdraw_display,
+        format_price_usd(transfer_amount.to::<u64>()),
         short_destination(&destination),
     ));
 

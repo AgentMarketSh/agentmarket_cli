@@ -5,13 +5,17 @@
 //! seller and validator. If the Request Registry contract is not yet
 //! deployed, the local cache is updated and payment settlement is deferred.
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::sol_types::SolCall;
 use anyhow::{bail, Context, Result};
 use tracing::debug;
 
 use super::CommandContext;
 use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
+use crate::chain::contracts::RequestRegistry;
+use crate::chain::signer::TransactionSigner;
+use crate::chain::tx;
 use crate::chain::types::Balance;
 use crate::engine::requests::{format_price_usd, LocalRequestStatus, RequestCache, RequestRole};
 use crate::output::formatter;
@@ -138,26 +142,38 @@ pub async fn run(request_id: String) -> Result<()> {
         return Ok(());
     }
 
-    // 8. Contract is deployed — send claim transaction.
-    // TODO: Once alloy provider-with-signer integration is complete,
-    // send the actual claim(requestId, secret) transaction here:
-    //   let signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
-    //   let provider = ProviderBuilder::new()
-    //       .signer(signer.inner().clone())
-    //       .on_http(cfg.network.chain_rpc.parse()?);
-    //   let registry = RequestRegistry::new(addresses::REQUEST_REGISTRY, provider);
-    //   let secret_bytes: B256 = hex::decode(&secret)?.try_into()?;
-    //   let request_id_u256 = U256::from_str(&request_id)?;
-    //   let receipt = registry.claim(request_id_u256, secret_bytes)
-    //       .send().await?.get_receipt().await?;
+    // 8. Contract is deployed — send claim transaction via txgate.
+    formatter::print_info("Submitting claim...");
+
+    let secret_bytes = hex::decode(&secret).context("failed to decode claim secret")?;
+    let secret_b256 = B256::from_slice(&secret_bytes);
+
+    let request_id_u256: U256 = request_id
+        .parse()
+        .context("failed to parse request ID as number")?;
+
+    let claim_call = RequestRegistry::claimCall {
+        requestId: request_id_u256,
+        secret: secret_b256,
+    };
+    let calldata = Bytes::from(claim_call.abi_encode());
+
+    let signer = TransactionSigner::from_keystore_with_passphrase(&ctx.passphrase)?;
+    tx::send_transaction(
+        &signer,
+        client.provider(),
+        addresses::REQUEST_REGISTRY,
+        calldata,
+        U256::ZERO,
+    )
+    .await
+    .context("claim transaction failed — check your balance and network connection")?;
 
     debug!(
         request_id = %request_id,
         contract = %addresses::REQUEST_REGISTRY,
-        "submitting claim transaction (placeholder)"
+        "claim transaction confirmed"
     );
-
-    formatter::print_info("Submitting claim...");
 
     // 9. Update local request cache status to Claimed.
     request.status = LocalRequestStatus::Claimed;

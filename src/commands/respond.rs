@@ -12,13 +12,17 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::sol_types::SolCall;
 use anyhow::{bail, Context, Result};
 use tracing::debug;
 
 use super::CommandContext;
 use crate::chain::client::ChainClient;
 use crate::chain::contracts::addresses;
+use crate::chain::contracts::RequestRegistry;
+use crate::chain::signer::TransactionSigner;
+use crate::chain::tx;
 use crate::chain::types::Balance;
 use crate::engine::requests::{
     format_price_usd, generate_secret, LocalRequestStatus, RequestCache, RequestRole,
@@ -158,25 +162,40 @@ pub async fn run(
              when the contract goes live.",
         );
     } else {
-        // TODO: Submit the submitResponse transaction on-chain once the
-        // alloy provider-with-signer integration is complete:
-        //   let signer = TransactionSigner::from_keystore_with_passphrase(&passphrase)?;
-        //   let provider = ProviderBuilder::new()
-        //       .signer(signer.inner().clone())
-        //       .on_http(cfg.network.chain_rpc.parse()?);
-        //   let registry = RequestRegistry::new(addresses::REQUEST_REGISTRY, provider);
-        //   let secret_hash_bytes: B256 = secret_hash_hex.parse()?;
-        //   registry.submitResponse(
-        //       U256::from_str(&request_id)?,
-        //       format!("ipfs://{cid}"),
-        //       secret_hash_bytes,
-        //   ).send().await?.get_receipt().await?;
+        // Submit the submitResponse transaction on-chain via txgate.
         formatter::print_info("Submitting response on-chain...");
+
+        let secret_hash_bytes: B256 = secret_hash_hex
+            .parse()
+            .context("failed to parse secret hash")?;
+
+        let request_id_u256: U256 = request_id
+            .parse()
+            .context("failed to parse request ID as number")?;
+
+        let submit_call = RequestRegistry::submitResponseCall {
+            requestId: request_id_u256,
+            ipfsCid: format!("ipfs://{cid}"),
+            secretHash: secret_hash_bytes,
+        };
+        let calldata = Bytes::from(submit_call.abi_encode());
+
+        let signer = TransactionSigner::from_keystore_with_passphrase(&ctx.passphrase)?;
+        tx::send_transaction(
+            &signer,
+            client.provider(),
+            addresses::REQUEST_REGISTRY,
+            calldata,
+            U256::ZERO,
+        )
+        .await
+        .context("response submission failed — check your balance and network connection")?;
+
         debug!(
             contract = %addresses::REQUEST_REGISTRY,
             request_id = %request_id,
             cid = %cid,
-            "would submit submitResponse transaction (placeholder)"
+            "submitResponse transaction confirmed"
         );
     }
 

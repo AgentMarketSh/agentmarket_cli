@@ -23,6 +23,7 @@ pub struct CommandContext {
     pub cfg: config::store::Config,
     pub public_key: String,
     pub address: String,
+    pub passphrase: String,
 }
 
 impl CommandContext {
@@ -53,6 +54,7 @@ impl CommandContext {
             cfg,
             public_key,
             address,
+            passphrase,
         })
     }
 
@@ -72,6 +74,7 @@ impl CommandContext {
             cfg,
             public_key,
             address,
+            passphrase,
         })
     }
 }
